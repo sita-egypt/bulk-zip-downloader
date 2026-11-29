@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bulk Zip Downloader</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --mute:#6b7280; --line:#e3e6ea; --accent:#2563eb; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1f26; --ink:#e8ebef; --mute:#8b94a1; --line:#2a313a; --accent:#5b8def; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui,Segoe UI,sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:22px; margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-weight:600; margin:0 0 6px; }
+  .hint { color:var(--mute); font-size:13px; font-weight:400; }
+  textarea, input[type=text], input[type=number] { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:7px; background:var(--bg); color:var(--ink); font:inherit; }
+  textarea { min-height:150px; font-family:ui-monospace,Consolas,monospace; font-size:13px; resize:vertical; }
+  .row { display:grid; grid-template-columns:2fr 1fr 1fr; gap:12px; margin-top:12px; }
+  @media (max-width:640px){ .row{grid-template-columns:1fr;} }
+  .checks { display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; }
+  .checks label { font-weight:400; display:flex; gap:6px; align-items:center; margin:0; }
+  button { font:inherit; padding:9px 16px; border-radius:7px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:hover { filter:brightness(.96); }
+  .actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
+  .summary { display:flex; gap:16px; flex-wrap:wrap; color:var(--mute); font-size:14px; margin-bottom:10px; }
+  .summary b { color:var(--ink); }
+  .job { padding:12px 0; border-top:1px solid var(--line); }
+  .job:first-child { border-top:0; }
+  .top { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
+  .name { font-weight:600; word-break:break-all; }
+  .st { font-size:13px; white-space:nowrap; }
+  .bar { height:10px; background:var(--line); border-radius:99px; overflow:hidden; margin:8px 0 4px; position:relative; }
+  .fill { height:100%; width:0; background:var(--accent); border-radius:99px; transition:width .25s; }
+  .done .fill { background:var(--ok); } .failed .fill { background:var(--bad); } .skipped .fill { background:var(--warn); }
+  .connecting .fill, .downloading.indet .fill { width:35%!important; animation:slide 1.2s infinite ease-in-out; opacity:.6; }
+  @keyframes slide { 0%{margin-left:-35%} 100%{margin-left:100%} }
+  .meta { display:flex; justify-content:space-between; color:var(--mute); font-size:12.5px; gap:12px; }
+  .meta span:last-child { text-align:right; word-break:break-all; }
+  .done .st { color:var(--ok); } .failed .st { color:var(--bad); } .skipped .st { color:var(--warn); }
+  .empty { color:var(--mute); text-align:center; padding:20px 0; }
+  .x { padding:2px 8px; font-size:12px; margin-left:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bulk Zip Downloader</h1>
+
+  <div class="card">
+    <label for="list">Domains <span class="hint">— one per line. Optional custom folder after a comma: <code>example.com, D:\Backups\example</code>. Full URLs also work.</span></label>
+    <textarea id="list" placeholder="belmar-sd.com&#10;cleopatracruise.com&#10;example.com, D:\Other\Folder"></textarea>
+    <div class="row">
+      <div>
+        <label for="target">Target location <span class="hint">— each domain gets its own sub-folder</span></label>
+        <input type="text" id="target" placeholder="G:\My Drive\_website Full backup\_Monthly full backup\2026-Nov">
+      </div>
+      <div>
+        <label for="filename">File name</label>
+        <input type="text" id="filename" value="FTP.zip">
+      </div>
+      <div>
+        <label for="conc">Parallel downloads</label>
+        <input type="number" id="conc" min="1" max="8" value="2">
+      </div>
+    </div>
+    <div class="checks">
+      <label><input type="checkbox" id="skip" checked> Skip if file already exists</label>
+      <label><input type="checkbox" id="zip" checked> Reject files that aren't zips</label>
+    </div>
+    <div class="actions">
+      <button class="primary" id="start">Start downloading</button>
+      <button id="cancelAll">Cancel all</button>
+      <button id="clear">Clear finished</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="summary" id="summary"></div>
+    <div id="jobs"><div class="empty">No downloads yet.</div></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const jobs = new Map();
+
+// remember form values
+for (const id of ['list','target','filename','conc']) {
+  try { const v = localStorage.getItem('bzd_'+id); if (v !== null) $(id).value = v; } catch {}
+  $(id).addEventListener('input', () => { try { localStorage.setItem('bzd_'+id, $(id).value); } catch {} });
+}
+
+function fmt(n) {
+  if (!n) return '0 B';
+  const u = ['B','KB','MB','GB','TB']; let i = 0;
+  while (n >= 1024 && i < u.length-1) { n /= 1024; i++; }
+  return n.toFixed(i > 1 ? 1 : 0) + ' ' + u[i];
+}
+const LABEL = { queued:'Queued', connecting:'Connecting', downloading:'Downloading', done:'Done', failed:'Failed', skipped:'Skipped', cancelled:'Cancelled' };
+
+function render() {
+  const el = $('jobs');
+  if (!jobs.size) { el.innerHTML = '<div class="empty">No downloads yet.</div>'; $('summary').innerHTML=''; return; }
+  const counts = {}; let got = 0;
+  for (const j of jobs.values()) { counts[j.status] = (counts[j.status]||0)+1; got += j.received||0; }
+  $('summary').innerHTML = `<span>Total <b>${jobs.size}</b></span><span>Done <b>${counts.done||0}</b></span><span>Active <b>${(counts.downloading||0)+(counts.connecting||0)}</b></span><span>Queued <b>${counts.queued||0}</b></span><span>Skipped <b>${counts.skipped||0}</b></span><span>Failed <b>${counts.failed||0}</b></span><span>Downloaded <b>${fmt(got)}</b></span>`;
+  for (const j of [...jobs.values()].sort((a,b)=>a.id-b.id)) {
+    let n = document.getElementById('job'+j.id);
+    if (!n) { n = document.createElement('div'); n.id='job'+j.id; el.appendChild(n); }
+    const known = j.total > 0;
+    const pct = j.status==='done'||j.status==='skipped' ? 100 : known ? Math.min(100, j.received/j.total*100) : 0;
+    const active = ['queued','connecting','downloading'].includes(j.status);
+    n.className = 'job ' + j.status + (j.status==='downloading' && !known ? ' indet' : '');
+    n.innerHTML = `<div class="top"><span class="name">${esc(j.label)}</span><span class="st">${LABEL[j.status]}${known && j.status==='downloading' ? ' · '+pct.toFixed(1)+'%' : ''}${active ? `<button class="x" onclick="cancel(${j.id})">Cancel</button>`:''}</span></div>
+      <div class="bar"><div class="fill" style="width:${pct}%"></div></div>
+      <div class="meta"><span>${j.status==='queued' ? 'Waiting for a free slot' : j.status==='connecting' ? 'Waiting for server (it may be preparing the file)…' : fmt(j.received)+(known?' / '+fmt(j.total):'')+(j.speed&&j.status==='downloading'?' · '+fmt(j.speed)+'/s':'')}${j.message && j.status!=='connecting' ? ' — '+esc(j.message):''}</span><span>${j.dir ? esc(j.dir+'\\'+j.file) : ''}</span></div>`;
+  }
+}
+function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function connect() {
+  const es = new EventSource('/api/events');
+  es.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    if (d.reset) {
+      const keep = new Set(d.ids);
+      for (const id of [...jobs.keys()]) if (!keep.has(id)) { jobs.delete(id); document.getElementById('job'+id)?.remove(); }
+    } else jobs.set(d.id, d);
+    render();
+  };
+}
+connect();
+
+async function post(url, body) {
+  const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{}) });
+  return r.json();
+}
+function cancel(id) { post('/api/cancel', { id }); }
+
+$('start').onclick = async () => {
+  if (!$('list').value.trim()) return alert('Paste at least one domain.');
+  await post('/api/start', { list:$('list').value, target:$('target').value, filename:$('filename').value || 'FTP.zip',
+    concurrency:+$('conc').value, skipExisting:$('skip').checked, requireZip:$('zip').checked });
+};
+$('cancelAll').onclick = () => post('/api/cancel', { id:'all' });
+$('clear').onclick = () => post('/api/clear');
+</script>
+</body>
+</html>

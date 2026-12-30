@@ -3,10 +3,58 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
+const dns = require('dns');
 const { URL } = require('url');
 
 const PORT = process.env.PORT || 3939;
-const HOST = '127.0.0.1';
+// Default: this PC only. For a phone or server set BZD_HOST=0.0.0.0, BZD_DIR=<download folder>
+// and (recommended) BZD_ALLOW=<your network, e.g. 192.168.1.0/24>.
+const HOST = process.env.BZD_HOST || '127.0.0.1';
+const LAN_MODE = !['127.0.0.1', 'localhost', '::1'].includes(HOST);
+// Server mode: every download goes under ROOT/<domain>/, whatever the page asks for, and the
+// finished files can be downloaded from the page. Required when the app is open to the network.
+const ROOT = process.env.BZD_DIR ? path.resolve(process.env.BZD_DIR) : null;
+if (ROOT && ROOT === path.parse(ROOT).root) { console.error('BZD_DIR must be a folder, not the drive root.'); process.exit(1); }
+if (LAN_MODE && !ROOT) { console.error('BZD_HOST opens the app to the network, so BZD_DIR (the folder downloads go into) must be set too.'); process.exit(1); }
+
+function ipToInt(ip) { return ip.split('.').reduce((a, o) => a * 256 + Number(o), 0); }
+function parseCidr(s) {
+  const [ip, bits = '32'] = s.split('/');
+  const n = Number(bits);
+  if (!net.isIPv4(ip) || !(n >= 0 && n <= 32)) { console.error(`BZD_ALLOW: ignoring "${s}"`); return null; }
+  return { base: ipToInt(ip), bits: n };
+}
+function inCidr(ip, c) {
+  const div = 2 ** (32 - c.bits);
+  return Math.floor(ipToInt(ip) / div) === Math.floor(c.base / div);
+}
+// Who may open the page when it is open to the network (this machine always may).
+const ALLOW = (process.env.BZD_ALLOW || '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16').split(',').map((s) => s.trim()).filter(Boolean).map(parseCidr).filter(Boolean);
+function clientAllowed(addr) {
+  addr = String(addr || '').replace(/^::ffff:/, '');
+  if (addr === '::1' || addr === '127.0.0.1') return true;
+  return net.isIPv4(addr) && ALLOW.some((c) => inCidr(addr, c));
+}
+// Server mode never fetches from this machine or the local network (the page could otherwise be used to probe it).
+function isPrivateIp(ip) {
+  ip = String(ip).replace(/^::ffff:/, '');
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  const l = ip.toLowerCase();
+  return l === '::' || l === '::1' || l.startsWith('fc') || l.startsWith('fd') || /^fe[89ab]/.test(l) || l.startsWith('::ffff:');
+}
+function safeLookup(hostname, options, cb) {
+  dns.lookup(hostname, options, (err, address, family) => {
+    if (err) return cb(err);
+    const list = Array.isArray(address) ? address.map((a) => a.address) : [address];
+    if (list.some(isPrivateIp)) return cb(new Error('Blocked: that address is on a private network'));
+    cb(null, address, family);
+  });
+}
+
 const jobs = new Map(); // id -> job
 const clients = new Set();
 let nextId = 1;
@@ -47,13 +95,22 @@ function parseLines(text, defaultTarget, filename) {
       url = new URL(`https://${target}/${encodeURIComponent(filename)}`);
     }
     const root = (folder || defaultTarget || '').trim().replace(/^"|"$/g, '');
-    if (!root) { out.push({ label: name, error: 'No target location' }); continue; }
+    if (ROOT) {
+      if (folder) { out.push({ label: name, error: 'Custom folders are turned off on this server' }); continue; }
+    } else if (!root) { out.push({ label: name, error: 'No target location' }); continue; }
+    let file = '';
+    try { file = path.basename(decodeURIComponent(url.pathname)); } catch { /* bad %-escape: use the default name */ }
+    file = file.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+    if (!file || /^\.+$/.test(file)) file = filename;
+    const safeName = ROOT ? name.replace(/[^a-z0-9.-]/gi, '_') : name;
+    if (ROOT && (!safeName || /^\.+$/.test(safeName))) { out.push({ label: name, error: 'Invalid host name' }); continue; }
     out.push({
       label: name,
       url: url.toString(),
-      // folder given per line = used as-is; global target = a sub-folder named after the domain
-      dir: folder ? root : path.join(root, name),
-      file: path.basename(decodeURIComponent(url.pathname)) || filename,
+      // server mode: always ROOT/<domain>. Otherwise a folder given per line is used as-is;
+      // the global target gets a sub-folder named after the domain
+      dir: ROOT ? path.join(ROOT, safeName) : (folder ? root : path.join(root, name)),
+      file,
     });
   }
   return out;
@@ -75,7 +132,9 @@ function startJob(j, opts) {
   const go = (urlStr) => {
     const u = new URL(urlStr);
     const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.get(u, { headers: { 'User-Agent': 'BulkZipDownloader/1.0' } }, (res) => {
+    const bare = u.hostname.replace(/^\[|\]$/g, '');
+    if (ROOT && net.isIP(bare) && isPrivateIp(bare)) return update(j, { status: 'failed', message: 'Blocked: that address is on a private network' });
+    const req = lib.get(u, { headers: { 'User-Agent': 'BulkZipDownloader/1.0' }, ...(ROOT ? { lookup: safeLookup } : {}) }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         if (++redirects > 8) return update(j, { status: 'failed', message: 'Too many redirects' });
@@ -169,15 +228,57 @@ function json(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function listFiles() {
+  const out = [];
+  let dirs = [];
+  try { dirs = fs.readdirSync(ROOT, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return out; }
+  for (const d of dirs) {
+    let files = [];
+    try {
+      files = fs.readdirSync(path.join(ROOT, d.name), { withFileTypes: true })
+        .filter((f) => f.isFile() && !f.name.endsWith('.part'))
+        .map((f) => { const st = fs.statSync(path.join(ROOT, d.name, f.name)); return { name: f.name, size: st.size, mtime: st.mtimeMs }; });
+    } catch { /* unreadable folder: skip */ }
+    if (files.length) out.push({ name: d.name, files });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+function sendFile(res, rel) {
+  let p;
+  try { p = path.resolve(ROOT, decodeURIComponent(rel)); } catch { res.writeHead(400); return res.end('Bad path'); }
+  if (!p.startsWith(ROOT + path.sep) || p.endsWith('.part')) { res.writeHead(403); return res.end('Forbidden'); }
+  let st;
+  try { st = fs.statSync(p); } catch { res.writeHead(404); return res.end('Not found'); }
+  if (!st.isFile()) { res.writeHead(404); return res.end('Not found'); }
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': st.size,
+    'Content-Disposition': `attachment; filename="${path.basename(p).replace(/["\r\n]/g, '_')}"`,
+  });
+  fs.createReadStream(p).pipe(res);
+}
+
 const server = http.createServer(async (req, res) => {
-  // Only accept requests addressed to localhost (blocks DNS-rebinding / cross-site calls)
-  const host = (req.headers.host || '').split(':')[0];
-  if (!['localhost', '127.0.0.1'].includes(host)) { res.writeHead(403); return res.end('Forbidden'); }
+  // Open to the network: only the allowed addresses (this machine always may)
+  if (LAN_MODE && !clientAllowed(req.socket.remoteAddress)) { res.writeHead(403); return res.end('Forbidden'); }
+  // Only accept requests addressed to localhost, or (when open to the network) a plain IP address.
+  // A made-up host name could be a DNS-rebinding attack; this blocks it and cross-site calls.
+  const hostHeader = req.headers.host || '';
+  const host = hostHeader.startsWith('[') ? hostHeader.slice(1, hostHeader.indexOf(']')) : hostHeader.split(':')[0];
+  if (!(['localhost', '127.0.0.1'].includes(host) || (LAN_MODE && net.isIP(host)))) { res.writeHead(403); return res.end('Forbidden'); }
   if (req.method === 'POST') {
     const origin = req.headers.origin;
-    if (origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) { res.writeHead(403); return res.end('Forbidden'); }
+    if (origin) {
+      let ok = false;
+      try { ok = LAN_MODE ? new URL(origin).host === hostHeader : /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin); } catch { /* bad Origin */ }
+      if (!ok) { res.writeHead(403); return res.end('Forbidden'); }
+    }
   }
   const url = new URL(req.url, 'http://localhost');
+
+  if (req.method === 'GET' && url.pathname === '/api/config') return json(res, 200, { serverMode: !!ROOT });
+  if (ROOT && req.method === 'GET' && url.pathname === '/api/files') return json(res, 200, { domains: listFiles() });
+  if (ROOT && req.method === 'GET' && url.pathname.startsWith('/files/')) return sendFile(res, url.pathname.slice(7));
 
   if (req.method === 'GET' && url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -228,4 +329,7 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end('Not found');
 });
 
-server.listen(PORT, HOST, () => console.log(`Bulk Zip Downloader running at http://localhost:${PORT}`));
+server.listen(PORT, HOST, () => {
+  console.log(`Bulk Zip Downloader running at http://localhost:${PORT}`);
+  if (ROOT) console.log(`Server mode: downloads go to ${ROOT}` + (LAN_MODE ? `; open to ${ALLOW.length ? process.env.BZD_ALLOW || 'private networks' : 'this machine only'}` : ''));
+});

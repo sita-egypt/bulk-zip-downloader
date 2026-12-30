@@ -1,0 +1,9 @@
+{
+  "name": "bulk-zip-downloader",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Downloads a zip file from a list of domains into per-domain folders, with live progress. Zero dependencies.",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

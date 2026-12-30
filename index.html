@@ -48,10 +48,10 @@
   <h1>Bulk Zip Downloader</h1>
 
   <div class="card">
-    <label for="list">Domains <span class="hint">— one per line. Optional custom folder after a comma: <code>example.com, D:\Backups\example</code>. Full URLs also work.</span></label>
+    <label for="list">Domains <span class="hint" id="listHint">— one per line. Optional custom folder after a comma: <code>example.com, D:\Backups\example</code>. Full URLs also work.</span></label>
     <textarea id="list" placeholder="belmar-sd.com&#10;cleopatracruise.com&#10;example.com, D:\Other\Folder"></textarea>
     <div class="row">
-      <div>
+      <div id="targetBox">
         <label for="target">Target location <span class="hint">— each domain gets its own sub-folder</span></label>
         <input type="text" id="target" placeholder="G:\My Drive\_website Full backup\_Monthly full backup\2026-Nov">
       </div>
@@ -78,6 +78,11 @@
   <div class="card">
     <div class="summary" id="summary"></div>
     <div id="jobs"><div class="empty">No downloads yet.</div></div>
+  </div>
+
+  <div class="card" id="filesCard" style="display:none">
+    <label>Files on this server <span class="hint">— click a file to download it to this computer</span> <button class="x" id="refreshFiles">Refresh</button></label>
+    <div id="files"><div class="empty">Nothing downloaded yet.</div></div>
   </div>
 </main>
 
@@ -128,9 +133,32 @@ function connect() {
       for (const id of [...jobs.keys()]) if (!keep.has(id)) { jobs.delete(id); document.getElementById('job'+id)?.remove(); }
     } else jobs.set(d.id, d);
     render();
+    if (d.status === 'done') refreshSoon();
   };
 }
 connect();
+
+// Server mode (the app runs on a phone or server): downloads stay there, so list them for download
+let serverMode = false, filesTimer = null;
+function refreshSoon() { if (serverMode) { clearTimeout(filesTimer); filesTimer = setTimeout(loadFiles, 600); } }
+async function loadFiles() {
+  try {
+    const { domains } = await (await fetch('/api/files')).json();
+    $('files').innerHTML = domains.length
+      ? domains.map((d) => `<div class="job"><div class="top"><span class="name">${esc(d.name)}</span></div>` + d.files.map((f) =>
+          `<div class="meta"><span><a href="/files/${encodeURIComponent(d.name)}/${encodeURIComponent(f.name)}" download>${esc(f.name)}</a></span><span>${fmt(f.size)} · ${new Date(f.mtime).toLocaleString()}</span></div>`).join('') + '</div>').join('')
+      : '<div class="empty">Nothing downloaded yet.</div>';
+  } catch { /* leave the list as it was */ }
+}
+fetch('/api/config').then((r) => r.json()).then((c) => {
+  serverMode = !!c.serverMode;
+  if (!serverMode) return;
+  $('targetBox').style.display = 'none';
+  $('filesCard').style.display = '';
+  $('listHint').textContent = '— one per line. Full URLs also work. Files are kept on this server; download them from the list below.';
+  $('refreshFiles').onclick = loadFiles;
+  loadFiles();
+}).catch(() => {});
 
 async function post(url, body) {
   const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{}) });
